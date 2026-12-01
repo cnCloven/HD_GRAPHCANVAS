@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from graphcanvas.parse import ParseFailure, ParseSuccess, parse_graph
+from graphcanvas.parse import ParseFailure, ParseSuccess, parse_graph, select_graph_variable
 from tests.fixtures import BROKEN, CONDITIONAL, OTHER_BUILDER, SAMPLE
 
 
@@ -53,7 +53,7 @@ class ParseTests(unittest.TestCase):
             self.assertIsInstance(result, ParseSuccess)
             self.assertFalse(marker.exists())
 
-    def test_wrapped_compile_is_not_a_builder(self):
+    def test_factory_assigned_to_graph_is_a_builder(self):
         source = (
             "def greet_node(state):\n"
             "    return state\n"
@@ -63,10 +63,115 @@ class ParseTests(unittest.TestCase):
             "    return builder.compile()\n"
             "graph = make()\n"
         )
+        self.assertEqual(select_graph_variable(source), "graph")
+        result = parse_graph(source, "graph")
+        self.assertIsInstance(result, ParseSuccess)
+        assert isinstance(result, ParseSuccess)
+        self.assertIn("greet", _names(result))
+        self.assertNotIn("greet_node", _names(result))
+
+    def test_compile_of_outer_builder_inside_function_is_not_a_builder(self):
+        source = (
+            "def greet_node(state):\n"
+            "    return state\n"
+            "builder = StateGraph(SimpleState)\n"
+            "def make():\n"
+            "    builder.add_node('greet', greet_node)\n"
+            "    return builder.compile()\n"
+            "graph = make()\n"
+        )
+        self.assertIsNone(select_graph_variable(source))
         result = parse_graph(source, "graph")
         self.assertIsInstance(result, ParseFailure)
         assert isinstance(result, ParseFailure)
         self.assertEqual(result.message, "无法识别构建器")
+
+    def test_list_of_starts_draws_one_normal_edge_each(self):
+        source = (
+            "builder = StateGraph(SimpleState)\n"
+            'builder.add_edge(["code_chain", "step6"], "step5")\n'
+            "graph = builder.compile()\n"
+        )
+        result = parse_graph(source, "graph")
+        assert isinstance(result, ParseSuccess)
+        pairs = [(edge.source, edge.target, edge.conditional) for edge in result.edges]
+        self.assertEqual(pairs, [("code_chain", "step5", False), ("step6", "step5", False)])
+
+    def test_unrecognized_list_item_is_skipped(self):
+        source = (
+            "builder = StateGraph(SimpleState)\n"
+            'builder.add_edge(["kept", make_name()], "sink")\n'
+            "graph = builder.compile()\n"
+        )
+        result = parse_graph(source, "graph")
+        assert isinstance(result, ParseSuccess)
+        self.assertEqual(
+            [(edge.source, edge.target, edge.conditional) for edge in result.edges],
+            [("kept", "sink", False)],
+        )
+        self.assertNotIn("make_name", _names(result))
+
+    def test_unrecognized_end_draws_no_edge(self):
+        source = (
+            "builder = StateGraph(SimpleState)\n"
+            'builder.add_edge(["left", "right"], make_name())\n'
+            "graph = builder.compile()\n"
+        )
+        result = parse_graph(source, "graph")
+        assert isinstance(result, ParseSuccess)
+        self.assertEqual(result.edges, [])
+
+    def test_list_start_does_not_duplicate_an_existing_normal_edge(self):
+        source = (
+            "builder = StateGraph(SimpleState)\n"
+            'builder.add_edge("code_chain", "step5")\n'
+            'builder.add_edge(["code_chain", "step6"], "step5")\n'
+            "graph = builder.compile()\n"
+        )
+        result = parse_graph(source, "graph")
+        assert isinstance(result, ParseSuccess)
+        pairs = [(edge.source, edge.target, edge.conditional) for edge in result.edges]
+        self.assertEqual(pairs, [("code_chain", "step5", False), ("step6", "step5", False)])
+
+    def test_outer_factory_and_join_edges_together(self):
+        source = "\n".join(
+            [
+                "def step(state):",
+                "    return state",
+                "def _compile_code_chain(agent):",
+                "    chain = StateGraph(State)",
+                '    chain.add_node("step3", step)',
+                "    return chain.compile()",
+                "def build(agent=None):",
+                "    _compile_code_chain(agent)",
+                "    graph = StateGraph(State)",
+                '    graph.add_node("code_chain", step)',
+                '    graph.add_node("step6", step)',
+                '    graph.add_node("step5", step)',
+                '    graph.add_node("step7", step)',
+                '    graph.add_node("step8", step)',
+                '    graph.add_edge(["code_chain", "step6"], "step5")',
+                '    graph.add_edge(["step5", "step7"], "step8")',
+                "    return graph.compile()",
+            ]
+        )
+        variable = select_graph_variable(source)
+        self.assertEqual(variable, "build")
+        result = parse_graph(source, variable)
+        assert isinstance(result, ParseSuccess)
+        names = set(_names(result))
+        self.assertTrue({"code_chain", "step5", "step6", "step7", "step8"} <= names)
+        self.assertNotIn("step3", names)
+        joins = [(edge.source, edge.target, edge.conditional) for edge in result.edges]
+        self.assertEqual(
+            joins,
+            [
+                ("code_chain", "step5", False),
+                ("step6", "step5", False),
+                ("step5", "step8", False),
+                ("step7", "step8", False),
+            ],
+        )
 
 
 class ConditionalEdgeTests(unittest.TestCase):

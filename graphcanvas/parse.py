@@ -48,9 +48,10 @@ def parse_graph(source: str, variable: str) -> ParseSuccess | ParseFailure:
 
     functions = _module_functions(tree)
     imported = _module_imports(tree)
-    builder_name = _builder_for(tree, variable)
-    if builder_name is None:
+    located = _builder_for(tree, variable)
+    if located is None:
         return ParseFailure("无法识别构建器")
+    builder_name, statements = located
 
     nodes: dict[str, NodeInfo] = {}
     edges: list[EdgeInfo] = []
@@ -59,7 +60,7 @@ def parse_graph(source: str, variable: str) -> ParseSuccess | ParseFailure:
     def touch(name: str) -> None:
         nodes.setdefault(name, NodeInfo(name))
 
-    for call in _builder_calls(tree, builder_name):
+    for call in _builder_calls(statements, builder_name):
         attr = call.func.attr  # type: ignore[attr-defined]
         if attr == "add_node" and call.args:
             node_name = _endpoint(call.args[0])
@@ -69,13 +70,13 @@ def parse_graph(source: str, variable: str) -> ParseSuccess | ParseFailure:
             if len(call.args) >= 2:
                 jumps[node_name] = _classify(call.args[1], functions, imported)
         elif attr == "add_edge" and len(call.args) >= 2:
-            source_name = _endpoint(call.args[0])
             target_name = _endpoint(call.args[1])
-            if source_name is None or target_name is None:
+            if target_name is None:
                 continue
-            touch(source_name)
-            touch(target_name)
-            _replace_with_normal(edges, source_name, target_name)
+            for source_name in _edge_sources(call.args[0]):
+                touch(source_name)
+                touch(target_name)
+                _replace_with_normal(edges, source_name, target_name)
         elif attr == "add_conditional_edges" and call.args:
             source_name = _endpoint(call.args[0])
             if source_name is None:
@@ -115,9 +116,12 @@ def _module_imports(tree: ast.AST) -> set[str]:
 
 
 def select_graph_variable(source: str) -> str | None:
-    """选出编译结果变量。有 graph 用 graph，否则仅有一处时用那一处。
+    """选出编译结果。有 graph 用 graph，否则仅有一处时用那一处。
 
-    只看模块级 `名字 = 构建器.compile()`。构建器必须在同模块里被赋过 StateGraph。
+    模块级 `名字 = 构建器.compile()` 优先，构建器必须在同模块里被赋过 StateGraph。
+    没有这种赋值时，接受工厂函数：函数直接语句里创建 StateGraph，并 return 它的 compile()。
+    返回值赋给了模块级名字就用那个名字；没赋名且恰好一个工厂函数时用函数名。
+    多个工厂、且没有模块级赋值时，被另一个工厂以函数名调用的不算，剩下恰好一个就用它。
     不执行源码。无法唯一确定时返回 None。
     """
     try:
@@ -130,6 +134,22 @@ def select_graph_variable(source: str) -> str | None:
         return "graph"
     if len(valid) == 1:
         return valid[0]
+    if valid:
+        return None
+    factories = _factory_sites(tree)
+    bindings = _factory_bindings(tree, set(factories))
+    if "graph" in bindings:
+        return "graph"
+    if len(bindings) == 1:
+        return next(iter(bindings))
+    if bindings:
+        return None
+    if len(factories) == 1:
+        return next(iter(factories))
+    called = _called_inner_factories(tree, set(factories))
+    outer = [name for name in factories if name not in called]
+    if len(outer) == 1:
+        return outer[0]
     return None
 
 
@@ -156,17 +176,138 @@ def _scan_assignments(tree: ast.AST) -> tuple[set[str], dict[str, str]]:
     return builders, compiled
 
 
-def _builder_for(tree: ast.AST, variable: str) -> str | None:
+def _factory_sites(tree: ast.AST) -> dict[str, str]:
+    """模块级工厂函数：函数名 -> 函数内的 StateGraph 变量名。"""
+    found: dict[str, str] = {}
+    for stmt in getattr(tree, "body", []):
+        if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        builder_name = _factory_builder_name(stmt)
+        if builder_name is not None:
+            found[stmt.name] = builder_name
+    return found
+
+
+def _factory_builder_name(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> str | None:
+    """函数直接语句里创建并交回的那一个构建器。写在 if 或循环里的不算。"""
+    builders: set[str] = set()
+    compiled: dict[str, str] = {}
+    returned: list[str] = []
+    for stmt in fn.body:
+        if isinstance(stmt, ast.Return):
+            if stmt.value is None:
+                continue
+            builder_name = _returned_builder(stmt.value, builders, compiled)
+            if builder_name is not None:
+                returned.append(builder_name)
+            continue
+        if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
+            continue
+        target_node = stmt.targets[0]
+        if not isinstance(target_node, ast.Name) or not isinstance(stmt.value, ast.Call):
+            if isinstance(target_node, ast.Name):
+                builders.discard(target_node.id)
+                compiled.pop(target_node.id, None)
+            continue
+        target = target_node.id
+        if _is_state_graph(stmt.value):
+            builders.add(target)
+            compiled.pop(target, None)
+            continue
+        builder_name = _compile_builder_name(stmt.value)
+        if builder_name is not None and builder_name in builders:
+            compiled[target] = builder_name
+            builders.discard(target)
+            continue
+        builders.discard(target)
+        compiled.pop(target, None)
+    if len(returned) != 1:
+        return None
+    return returned[0]
+
+
+def _returned_builder(expr: ast.AST, builders: set[str], compiled: dict[str, str]) -> str | None:
+    if isinstance(expr, ast.Call):
+        builder_name = _compile_builder_name(expr)
+        if builder_name is not None and builder_name in builders:
+            return builder_name
+    if isinstance(expr, ast.Name):
+        return compiled.get(expr.id)
+    return None
+
+
+def _called_inner_factories(tree: ast.AST, factories: set[str]) -> set[str]:
+    """被另一个工厂以函数名调用的工厂。自己调用自己、属性调用和别名调用不算。"""
+    bodies: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    for stmt in getattr(tree, "body", []):
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name in factories:
+            bodies[stmt.name] = stmt
+    called: set[str] = set()
+    for name, fn in bodies.items():
+        for child in fn.body:
+            for node in ast.walk(child):
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Name)
+                    and node.func.id in factories
+                    and node.func.id != name
+                ):
+                    called.add(node.func.id)
+    return called
+
+
+def _factory_bindings(tree: ast.AST, factories: set[str]) -> dict[str, str]:
+    """模块级 `名字 = 工厂函数()`。带参数的调用不算。"""
+    bound: dict[str, str] = {}
+    for stmt in getattr(tree, "body", []):
+        if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
+            continue
+        target_node = stmt.targets[0]
+        if not isinstance(target_node, ast.Name):
+            continue
+        target = target_node.id
+        call = stmt.value
+        if (
+            isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Name)
+            and call.func.id in factories
+            and not call.args
+            and not call.keywords
+        ):
+            bound[target] = call.func.id
+            continue
+        bound.pop(target, None)
+    return bound
+
+
+def _function_body(tree: ast.AST, name: str) -> list[ast.stmt] | None:
+    for stmt in getattr(tree, "body", []):
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name == name:
+            return stmt.body
+    return None
+
+
+def _builder_for(tree: ast.AST, variable: str) -> tuple[str, list[ast.stmt]] | None:
     builders, compiled = _scan_assignments(tree)
     builder_name = compiled.get(variable)
-    if builder_name is None or builder_name not in builders:
+    if builder_name is not None and builder_name in builders:
+        return builder_name, list(getattr(tree, "body", []))
+    factories = _factory_sites(tree)
+    bindings = _factory_bindings(tree, set(factories))
+    func_name = bindings.get(variable)
+    if func_name is None and variable in factories:
+        func_name = variable
+    if func_name is None:
         return None
-    return builder_name
+    body = _function_body(tree, func_name)
+    if body is None:
+        return None
+    return factories[func_name], body
 
 
-def _builder_calls(tree: ast.AST, builder_name: str) -> list[ast.Call]:
+def _builder_calls(statements: list[ast.stmt], builder_name: str) -> list[ast.Call]:
     found: list[ast.Call] = []
-    for stmt in getattr(tree, "body", []):
+    for stmt in statements:
         if not isinstance(stmt, ast.Expr) or not isinstance(stmt.value, ast.Call):
             continue
         call = stmt.value
@@ -203,6 +344,21 @@ def _endpoint(expr: ast.AST) -> str | None:
     if isinstance(expr, ast.Name):
         return expr.id
     return None
+
+
+def _edge_sources(expr: ast.AST) -> list[str]:
+    """一个起点，或列表字面量里每个认得出的起点。其他写法不猜。"""
+    if isinstance(expr, ast.List):
+        found: list[str] = []
+        for item in expr.elts:
+            name = _endpoint(item)
+            if name is not None:
+                found.append(name)
+        return found
+    name = _endpoint(expr)
+    if name is None:
+        return []
+    return [name]
 
 
 def _literal_targets(call: ast.Call) -> list[tuple[str, str]]:
