@@ -13,6 +13,7 @@ a = Analysis(
     hooksconfig={},
     runtime_hooks=[],
     excludes=[
+        "langgraph",
         "PySide6.QtWebEngine",
         "PySide6.QtWebEngineCore",
         "PySide6.QtWebEngineWidgets",

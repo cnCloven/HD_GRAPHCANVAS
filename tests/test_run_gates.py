@@ -2,6 +2,9 @@ import sys
 import unittest
 from unittest.mock import patch
 
+from pathlib import Path
+
+from graphcanvas.interpreter import default_interpreter
 from graphcanvas.run_gates import (
     allows_breakpoint,
     ordinary_node_names,
@@ -26,15 +29,32 @@ class BreakpointGateTests(unittest.TestCase):
 
 
 class RunnerCommandTests(unittest.TestCase):
-    def test_frozen_relaunches_itself(self):
-        args = runner_arguments(r"D:\dist\graphcanvas.exe", True)
-        self.assertEqual(args, [r"D:\dist\graphcanvas.exe", "--runner"])
-        self.assertTrue(args)
-        self.assertIn("--runner", args)
+    def test_frozen_default_is_the_bundled_interpreter_not_path(self):
+        tool = Path(r"D:\dist\graphcanvas")
+        decoy = r"C:\decoy\python.exe"
+        chosen = default_interpreter(
+            frozen=True,
+            tool_dir=tool,
+            window_executable=str(tool / "graphcanvas.exe"),
+            search_path=decoy,
+        )
+        args = runner_arguments(chosen)
+        self.assertEqual(Path(args[0]), (tool / "python" / "python.exe").resolve())
+        self.assertEqual(args[1:], ["-m", "graphcanvas.runner"])
+        self.assertNotIn("--runner", args)
+        self.assertNotEqual(Path(args[0]), Path(decoy))
 
-    def test_source_uses_module(self):
-        args = runner_arguments(r"C:\Python\python.exe", False)
-        self.assertEqual(args, [r"C:\Python\python.exe", "-m", "graphcanvas.runner"])
+    def test_source_uses_the_window_python_not_path(self):
+        decoy = r"C:\decoy\python.exe"
+        chosen = default_interpreter(
+            frozen=False,
+            tool_dir=Path(r"D:\repo"),
+            window_executable=r"C:\Python\python.exe",
+            search_path=decoy,
+        )
+        args = runner_arguments(chosen)
+        self.assertEqual(args, [str(Path(r"C:\Python\python.exe").resolve()), "-m", "graphcanvas.runner"])
+        self.assertNotEqual(Path(args[0]), Path(decoy))
         self.assertNotIn("--runner", args)
 
 

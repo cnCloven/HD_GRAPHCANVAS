@@ -24,8 +24,8 @@ def packaged_launch(frozen: bool | None = None) -> bool:
     return bool(frozen)
 
 
-def runner_arguments(executable: str, frozen: bool) -> list[str]:
-    """打包后再次启动自身。源码方式仍用 python -m。"""
-    if frozen:
-        return [executable, "--runner"]
-    return [executable, "-m", "graphcanvas.runner"]
+def runner_arguments(executable: str) -> list[str]:
+    """用绝对路径启动解释器，再执行运行器模块。"""
+    from graphcanvas.interpreter import runner_arguments as build
+
+    return build(executable)

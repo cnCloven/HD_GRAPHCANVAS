@@ -350,11 +350,17 @@ class RefuseTests(unittest.TestCase):
             window = MainWindow()
             try:
                 self.assertTrue(window.load_path(path))
-                with patch("graphcanvas.window.packaged_launch", return_value=True):
+                window._choice_override = Path(raw) / "no-choice.json"
+                with patch("graphcanvas.window.packaged_launch", return_value=True), patch(
+                    "graphcanvas.window.QProcess.start",
+                    return_value=None,
+                ):
                     window.run_graph()
-                self.assertTrue(window.launch_args)
-                self.assertIn("--runner", window.launch_args)
-                self.assertEqual(window.launch_args[0], sys.executable)
+                bundled = Path(sys.executable).resolve().parent / "python" / "python.exe"
+                self.assertEqual(Path(window.launch_args[0]), bundled.resolve())
+                self.assertEqual(window.launch_args[1:], ["-m", "graphcanvas.runner"])
+                self.assertNotIn("--runner", window.launch_args)
+                self.assertNotIn("PYTHONHOME", {key.upper() for key in window.launch_env})
             finally:
                 _close(window)
 
@@ -404,7 +410,11 @@ class SessionTests(unittest.TestCase):
             try:
                 window.run_graph()
                 self.assertTrue(
-                    _wait(lambda: "进入 greet" in window.output_view.toPlainText() and "GREET-RAN" in window.output_view.toPlainText()),
+                    _wait(
+                        lambda: "进入 greet" in window.output_view.toPlainText()
+                        and "GREET-RAN" in window.output_view.toPlainText()
+                        and not any(item.pending for item in window.canvas.nodes.values())
+                    ),
                     window.output_view.toPlainText(),
                 )
                 self.assertEqual(window.editor.toPlainText(), (Path(raw) / "graph.py").read_text(encoding="utf-8"))
@@ -674,3 +684,142 @@ class RunnerLifetimeTests(unittest.TestCase):
                     _close(first)
                 if second.isVisible():
                     _close(second)
+
+
+def _menu_action(window: MainWindow, text: str):
+    for top in window.menuBar().actions():
+        menu = top.menu()
+        if menu is None:
+            continue
+        for action in menu.actions():
+            if action.text() == text:
+                return action
+    raise AssertionError(text)
+
+
+class InterpreterMenuTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._app = QApplication.instance() or QApplication([])
+
+    def test_cancel_or_failed_probe_keeps_the_choice_file(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            record = root / "interpreter.json"
+            record.write_text("keep-me\n", encoding="utf-8")
+            window = MainWindow()
+            window._choice_override = record
+            try:
+                window._ask_interpreter_choice = lambda: "cancel"
+                _menu_action(window, "解释器").trigger()
+                self.assertEqual(record.read_text(encoding="utf-8"), "keep-me\n")
+                window._ask_interpreter_choice = lambda: "browse"
+                window._ask_python_file = lambda: str(root / "missing.exe")
+                _menu_action(window, "解释器").trigger()
+                self.assertEqual(record.read_text(encoding="utf-8"), "keep-me\n")
+                self.assertIn("无法作为 Python 启动", window.statusBar().currentMessage())
+                self.assertIsNone(window.proc)
+            finally:
+                _close(window)
+
+    def test_restore_default_removes_the_choice_file(self):
+        with tempfile.TemporaryDirectory() as raw:
+            record = Path(raw) / "interpreter.json"
+            record.write_text("keep-me\n", encoding="utf-8")
+            window = MainWindow()
+            window._choice_override = record
+            try:
+                window._ask_interpreter_choice = lambda: "default"
+                _menu_action(window, "解释器").trigger()
+                self.assertFalse(record.exists())
+                self.assertIn("默认", window.statusBar().currentMessage())
+            finally:
+                _close(window)
+
+
+class InstallMenuTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._app = QApplication.instance() or QApplication([])
+
+    def test_install_while_running_does_not_run_pip_or_edit_source(self):
+        window = MainWindow()
+        window.show()
+        proc = QProcess()
+        window.proc = proc
+        window.launch_args = [r"C:\old\python.exe", "-m", "graphcanvas.runner"]
+        window.editor.setPlainText("source stays")
+        window.output_view.setPlainText("已有输出")
+        window._message_action.setChecked(False)
+        try:
+            with patch.object(window, "_process_alive", return_value=True), patch.object(
+                QProcess, "start", side_effect=AssertionError("不应启动 pip")
+            ):
+                window.install_edit.setText("numpy")
+                window.install_button.click()
+            self.assertIn("未执行", window.output_view.toPlainText())
+            self.assertIn("已有输出", window.output_view.toPlainText())
+            self.assertTrue(window._message_action.isChecked())
+            self.assertEqual(window.editor.toPlainText(), "source stays")
+            self.assertEqual(window.launch_args, [r"C:\old\python.exe", "-m", "graphcanvas.runner"])
+            self.assertIs(window.proc, proc)
+        finally:
+            window.proc = None
+            _close(window)
+
+    def test_blank_input_installs_nothing(self):
+        window = MainWindow()
+        window.show()
+        window.output_view.setPlainText("已有")
+        window._message_action.setChecked(False)
+        try:
+            with patch.object(QProcess, "start", side_effect=AssertionError("不应启动 pip")):
+                window.install_edit.setText("   ")
+                window.install_button.click()
+                window.install_edit.returnPressed.emit()
+            self.assertEqual(window.output_view.toPlainText(), "已有")
+            self.assertFalse(window._message_action.isChecked())
+        finally:
+            _close(window)
+
+    def test_requirement_with_spaces_is_one_argument(self):
+        window = MainWindow()
+        calls: list[tuple] = []
+
+        def capture(proc, program, arguments=None, *args):
+            calls.append((program, [] if arguments is None else list(arguments)))
+
+        try:
+            window.install_edit.setText("numpy==1.26 && calc")
+            with patch.object(QProcess, "start", capture):
+                window.install_edit.returnPressed.emit()
+            self.assertEqual(len(calls), 1)
+            program, arguments = calls[0]
+            self.assertIsInstance(program, str)
+            self.assertEqual(arguments[:3], ["-m", "pip", "install"])
+            self.assertEqual(arguments[-1], "numpy==1.26 && calc")
+            self.assertNotIn("&&", program)
+        finally:
+            window._stop_install()
+            _close(window)
+
+    def test_closing_the_strip_does_not_stop_install(self):
+        window = MainWindow()
+        window.show()
+        proc = QProcess()
+        proc.start(sys.executable, ["-c", "import time; time.sleep(30)"])
+        self.assertTrue(proc.waitForStarted(5000))
+        window._install_proc = proc
+        try:
+            window._install_action.setChecked(False)
+            self.assertEqual(proc.state(), QProcess.ProcessState.Running)
+            self.assertFalse(window.install_strip.isVisible())
+            window.loaded_text = window.editor.toPlainText()
+            window.close()
+            self.assertEqual(proc.state(), QProcess.ProcessState.NotRunning)
+        finally:
+            if proc.state() != QProcess.ProcessState.NotRunning:
+                proc.kill()
+                proc.waitForFinished(1000)
+            if window.isVisible():
+                _close(window)

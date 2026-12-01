@@ -15,14 +15,7 @@ context: |
 #     tasks:
 #       - Break tasks into chunks of max 2 hours
 
-# Per-operation guidance (optional)
-# Add advisory guidance for how apply and archive work should be conducted.
-# This is separate from artifact rules above.
-# Example:
-#   operations:
-#     apply:
-#       guidance:
-#         - Keep test summaries concise
-#     archive:
-#       guidance:
-#         - Summarize the archive outcome before finishing
+operations:
+  apply:
+    guidance:
+      - 全部跟踪任务完成后、给出完成报告之前，在仓库根目录重新打包。先运行 python -m PyInstaller packaging/graphcanvas.spec --noconfirm，成功后再运行 python packaging/bundle_python.py --dest dist/graphcanvas。PyInstaller 会清空 dist/graphcanvas，捆绑脚本必须在它后面。还有未完成任务而暂停时不要打包。用户明确说不要打包时才跳过。任一条失败就如实说明，不要把产物说成已经更新。

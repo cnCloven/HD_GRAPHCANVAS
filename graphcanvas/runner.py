@@ -154,7 +154,9 @@ def _exec_as_main(path: Path) -> None:
         "__file__": str(path),
         "__package__": None,
     }
-    exec(compile(source, str(path), "exec"), namespace)
+    # 本模块开了 postponed annotations。compile 默认会把这个开关继承给用户文件，
+    # LangGraph 随后到 runner 的 __main__ 里找 Annotated，而不是用户文件的全局。
+    exec(compile(source, str(path), "exec", dont_inherit=True), namespace)
 
 
 def _run_user_file(path: Path, control: RunControl) -> None:
