@@ -18,12 +18,14 @@ from PySide6.QtGui import (
     QKeySequence,
     QPainter,
     QPainterPath,
+    QPalette,
     QPen,
     QSyntaxHighlighter,
     QTextCharFormat,
     QTextCursor,
 )
 from PySide6.QtWidgets import (
+    QAbstractButton,
     QGraphicsItem,
     QGraphicsPathItem,
     QGraphicsScene,
@@ -32,6 +34,7 @@ from PySide6.QtWidgets import (
     QGraphicsView,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMessageBox,
     QPlainTextEdit,
@@ -43,6 +46,17 @@ from PySide6.QtWidgets import (
 )
 
 from graphcanvas.drop import DropAccept, classify_drop
+from graphcanvas.interpreter import (
+    InterpreterError,
+    choice_file,
+    clear_choice,
+    plan_install,
+    resolve_interpreter,
+    run_probe,
+    runner_environment,
+    runner_source_directory,
+    store_selection,
+)
 from graphcanvas.job import Job
 from graphcanvas.layout import (
     NODE_H,
@@ -92,6 +106,58 @@ _LIGHT_VIEW_STYLE = f"QGraphicsView {{ {_FRAME} }}"
 _PLAIN_FRAME_STYLE = f"QPlainTextEdit {{ {_FRAME} }}"
 _INFO_STYLE = f"QPlainTextEdit {{ background: #000000; color: {DARK_TEXT}; {_FRAME} }}\n{_SCROLLBARS}"
 _SPLITTER_STYLE = "QSplitter::handle { background: #000000; }"
+_PLACEHOLDER = "#64748b"
+_INSTALL_STRIP_STYLE = "QWidget#installstrip { background: #000000; }"
+_MESSAGE_MIN_HEIGHT = 120
+_CLOSE_REST = "#e2e8f0"
+_CLOSE_HOVER_BG = "#c42b1c"
+_CLOSE_HOVER_INK = "#ffffff"
+
+
+class PanelCloseButton(QAbstractButton):
+    """面板右上角的叉。静止扁平，悬停铺红底，不随主题变。"""
+
+    _SIZE = 22
+    _INSET = 6
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFixedSize(self._SIZE, self._SIZE)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setToolTip("关闭")
+        self._hover = False
+
+    def enterEvent(self, event) -> None:
+        self._hover = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hover = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+        if self._hover:
+            painter.fillRect(self.rect(), QColor(_CLOSE_HOVER_BG))
+            color = QColor(_CLOSE_HOVER_INK)
+        else:
+            painter.fillRect(self.rect(), QColor(0, 0, 0, 0))
+            color = QColor(_CLOSE_REST)
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+        pen = QPen(color)
+        pen.setWidth(1)
+        painter.setPen(pen)
+        inset = self._INSET
+        last = self._SIZE - 1 - inset
+        painter.drawLine(inset, inset, last, last)
+        painter.drawLine(last, inset, inset, last)
+        painter.end()
 
 _KEYWORDS = (
     "def",
@@ -432,10 +498,14 @@ class MainWindow(QMainWindow):
         self.breakpoints: set[str] = set()
         self.pending: set[str] = set()
         self.proc: QProcess | None = None
+        self._install_proc: QProcess | None = None
         self._job: Job | None = None
         self._token: object | None = None
         self._stderr_buf = ""
         self.sent_commands: list[dict] = []
+        self.launch_args: list[str] = []
+        self.launch_env: dict[str, str] = {}
+        self._choice_override: Path | None = None
         self.paused = False
         self._jump_range: tuple[int, int] | None = None
         self.setWindowTitle("LangGraph 画布")
@@ -464,22 +534,59 @@ class MainWindow(QMainWindow):
         except Exception:
             self.highlighter = None
 
-        splitter = QSplitter()
-        splitter.setStyleSheet(_SPLITTER_STYLE)
-        splitter.addWidget(self.canvas)
-        splitter.addWidget(self.editor)
-        splitter.setSizes([640, 560])
+        self._message_action = QAction("底部消息栏", self)
+        self._message_action.setCheckable(True)
+        self._message_action.setChecked(True)
+        self._install_action = QAction("安装包", self)
+        self._install_action.setCheckable(True)
+        self._install_action.setChecked(True)
+
+        work = QSplitter()
+        work.setStyleSheet(_SPLITTER_STYLE)
+        work.setChildrenCollapsible(False)
+        work.addWidget(self.canvas)
+        work.addWidget(self.editor)
+        work.setSizes([640, 560])
+
+        self._bottom = QWidget()
+        self._bottom.setObjectName("bottomstack")
+        bottom_layout = QVBoxLayout(self._bottom)
+        bottom_layout.setContentsMargins(0, 0, 0, 0)
+        bottom_layout.setSpacing(0)
+        bottom_layout.addWidget(self._build_install_strip())
+        bottom_layout.addWidget(self._build_run_bar(), 1)
+
+        self.panel_splitter = QSplitter(Qt.Orientation.Vertical)
+        self.panel_splitter.setObjectName("panels")
+        self.panel_splitter.setStyleSheet(_SPLITTER_STYLE)
+        self.panel_splitter.setChildrenCollapsible(False)
+        self.panel_splitter.addWidget(work)
+        self.panel_splitter.addWidget(self._bottom)
+        self.panel_splitter.setStretchFactor(0, 1)
+        self.panel_splitter.setStretchFactor(1, 0)
+        hint = self._bottom.minimumSizeHint().height()
+        self.panel_splitter.setSizes([max(720 - hint, 1), hint])
+
         root = QWidget()
         layout = QVBoxLayout(root)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(splitter, 1)
-        layout.addWidget(self._build_run_bar())
+        layout.addWidget(self.panel_splitter)
         self.setCentralWidget(root)
+
+        self._message_action.toggled.connect(self._sync_panels)
+        self._install_action.toggled.connect(self._sync_panels)
 
         open_action = QAction("打开", self)
         open_action.setShortcut(QKeySequence.StandardKey.Open)
         open_action.triggered.connect(self.open_file)
         self.menuBar().addMenu("文件").addAction(open_action)
+        tools = self.menuBar().addMenu("工具")
+        choose_action = QAction("解释器", self)
+        choose_action.triggered.connect(self.choose_interpreter)
+        tools.addAction(choose_action)
+        window_menu = self.menuBar().addMenu("窗口")
+        window_menu.addAction(self._message_action)
+        window_menu.addAction(self._install_action)
 
         save_action = QAction("保存", self)
         save_action.setShortcut(QKeySequence.StandardKey.Save)
@@ -526,6 +633,7 @@ class MainWindow(QMainWindow):
             self.highlighter.apply_theme(dark)
         if self._jump_range is not None:
             self._select_lines(*self._jump_range)
+        self._paint_install_edit()
 
     def relayout(self) -> None:
         if self.model is None:
@@ -673,21 +781,18 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         if self.editor.toPlainText() == self.loaded_text:
-            self._stop_process()
-            self._close_job()
+            self._release_processes()
             event.accept()
             return
         choice = self._ask_unsaved()
         if choice == "save":
             if self.save():
-                self._stop_process()
-                self._close_job()
+                self._release_processes()
                 event.accept()
             else:
                 event.ignore()
         elif choice == "discard":
-            self._stop_process()
-            self._close_job()
+            self._release_processes()
             event.accept()
         else:
             # 取消关闭：不结束 runner，也不关掉 Job 句柄。
@@ -710,10 +815,39 @@ class MainWindow(QMainWindow):
             return "cancel"
         return "cancel"
 
+    def _build_install_strip(self) -> QWidget:
+        strip = QWidget()
+        strip.setObjectName("installstrip")
+        strip.setStyleSheet(_INSTALL_STRIP_STYLE)
+        layout = QHBoxLayout(strip)
+        layout.setContentsMargins(8, 4, 8, 4)
+        self.install_edit = QLineEdit()
+        self.install_edit.setPlaceholderText("请输入要安装的python包")
+        self.install_edit.returnPressed.connect(self.install_package)
+        self.install_button = QPushButton("安装")
+        self.install_button.clicked.connect(self.install_package)
+        close = PanelCloseButton()
+        close.setObjectName("installClose")
+        close.clicked.connect(lambda: self._install_action.setChecked(False))
+        layout.addWidget(self.install_edit, 1)
+        layout.addWidget(self.install_button)
+        layout.addWidget(close)
+        self.install_strip = strip
+        self._paint_install_edit()
+        return strip
+
+    def _paint_install_edit(self) -> None:
+        palette = self.install_edit.palette()
+        palette.setColor(QPalette.ColorRole.PlaceholderText, QColor(_PLACEHOLDER))
+        palette.setColor(QPalette.ColorRole.Text, QColor(DARK_TEXT))
+        palette.setColor(QPalette.ColorRole.Base, QColor("#000000"))
+        self.install_edit.setPalette(palette)
+
     def _build_run_bar(self) -> QWidget:
         bar = QWidget()
         bar.setObjectName("runbar")
         bar.setStyleSheet("QWidget#runbar { background: #000000; }")
+        bar.setMinimumHeight(_MESSAGE_MIN_HEIGHT)
         layout = QVBoxLayout(bar)
         layout.setContentsMargins(8, 4, 8, 8)
         row = QHBoxLayout()
@@ -721,15 +855,63 @@ class MainWindow(QMainWindow):
         self.clear_output_button = QPushButton("清空")
         self.clear_output_button.clicked.connect(self.clear_output)
         row.addWidget(self.clear_output_button)
+        close = PanelCloseButton()
+        close.setObjectName("messageClose")
+        close.clicked.connect(lambda: self._message_action.setChecked(False))
+        row.addWidget(close)
         layout.addLayout(row)
         self.output_view = QPlainTextEdit()
         self.output_view.setReadOnly(True)
         self.output_view.setPlaceholderText("运行消息")
-        self.output_view.setMinimumHeight(120)
+        self.output_view.setMinimumHeight(_MESSAGE_MIN_HEIGHT)
         self.output_view.setFrameShape(QPlainTextEdit.Shape.NoFrame)
         self.output_view.setStyleSheet(_INFO_STYLE)
         layout.addWidget(self.output_view)
+        self.message_panel = bar
         return bar
+
+    def _sync_panels(self, _checked: bool = False) -> None:
+        show_message = self._message_action.isChecked()
+        show_install = self._install_action.isChecked()
+        if not show_message and not show_install:
+            self.message_panel.setVisible(False)
+            self.install_strip.setVisible(False)
+            self._bottom.setVisible(False)
+            return
+        self._bottom.setVisible(True)
+        self.message_panel.setVisible(show_message)
+        self.install_strip.setVisible(show_install)
+        if show_message:
+            self._bottom.setMinimumHeight(0)
+            self._bottom.setMaximumHeight(16777215)
+            hint = max(self._bottom.minimumSizeHint().height(), _MESSAGE_MIN_HEIGHT)
+            sizes = self.panel_splitter.sizes()
+            if len(sizes) == 2 and sizes[1] < hint:
+                total = sum(sizes) or self.height() or 720
+                self.panel_splitter.setSizes([max(total - hint, 1), hint])
+            return
+        height = max(self.install_strip.sizeHint().height(), self.install_strip.minimumSizeHint().height(), 1)
+        self._bottom.setMinimumHeight(height)
+        self._bottom.setMaximumHeight(height)
+        sizes = self.panel_splitter.sizes()
+        total = sum(sizes) or self.height() or 720
+        self.panel_splitter.setSizes([max(total - height, 1), height])
+
+    def _show_message_panel(self) -> None:
+        if not self._message_action.isChecked():
+            self._message_action.setChecked(True)
+
+    def _append_output(self, text: str) -> None:
+        if not text:
+            return
+        self.output_view.moveCursor(QTextCursor.MoveOperation.End)
+        self.output_view.insertPlainText(text)
+        self._mirror_smoke()
+
+    def _release_processes(self) -> None:
+        self._stop_process()
+        self._stop_install()
+        self._close_job()
 
     def _node_names(self) -> list[str]:
         if self.model is None:
@@ -839,6 +1021,12 @@ class MainWindow(QMainWindow):
             self._debug_actions[button].setVisible(running)
 
     def _launch(self, command: dict) -> None:
+        try:
+            executable = self._resolved_interpreter()
+        except InterpreterError as exc:
+            self._refuse(exc.message)
+            return
+        self._show_message_panel()
         self._stop_process()
         self.clear_output()
         self.paused = False
@@ -849,16 +1037,173 @@ class MainWindow(QMainWindow):
         token = object()
         self._token = token
         self.proc = proc
-        proc.setProcessEnvironment(_runner_environment())
+        env = self._child_environment()
+        self.launch_env = env
+        proc.setProcessEnvironment(_qenv(env))
         proc.readyReadStandardOutput.connect(lambda token=token: self._read_stdout(token))
         proc.readyReadStandardError.connect(lambda token=token: self._read_stderr(token))
         proc.finished.connect(lambda code, status, token=token: self._on_finished(token))
         proc.started.connect(lambda token=token, command=command: self._on_started(token, command))
-        arguments = runner_arguments(sys.executable, packaged_launch())
+        arguments = runner_arguments(executable)
         self.launch_args = arguments
         proc.start(arguments[0], arguments[1:])
         self.statusBar().showMessage("正在运行")
         self._sync_debug_buttons()
+
+    def _tool_dir(self) -> Path:
+        if packaged_launch():
+            return Path(sys.executable).resolve().parent
+        return Path(__file__).resolve().parent.parent
+
+    def _runner_source(self) -> Path:
+        return runner_source_directory(
+            frozen=packaged_launch(),
+            tool_dir=self._tool_dir(),
+            source_root=Path(__file__).resolve().parent.parent,
+        )
+
+    def _choice_record(self) -> Path:
+        if self._choice_override is not None:
+            return self._choice_override
+        if packaged_launch():
+            return choice_file(frozen=True, tool_dir=self._tool_dir(), user_dir=Path("."))
+        appdata = os.environ.get("APPDATA")
+        user_dir = Path(appdata) if appdata else Path.home() / "AppData" / "Roaming"
+        return choice_file(frozen=False, tool_dir=self._tool_dir(), user_dir=user_dir)
+
+    def _resolved_interpreter(self) -> str:
+        return resolve_interpreter(
+            frozen=packaged_launch(),
+            tool_dir=self._tool_dir(),
+            window_executable=sys.executable,
+            record=self._choice_record(),
+        )
+
+    def _mirror_smoke(self) -> None:
+        target = os.environ.get("GRAPHCANVAS_SMOKE_OUT")
+        if not target:
+            return
+        Path(target).write_text(self.output_view.toPlainText(), encoding="utf-8")
+
+    def _parent_env(self) -> dict[str, str]:
+        system = QProcessEnvironment.systemEnvironment()
+        return {key: system.value(key) for key in system.keys()}
+
+    def _child_environment(self) -> dict[str, str]:
+        env = runner_environment(self._parent_env(), str(self._runner_source()))
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONUNBUFFERED"] = "1"
+        return env
+
+    def _ask_interpreter_choice(self) -> str:
+        box = QMessageBox(self)
+        box.setWindowTitle("解释器")
+        box.setText("选择跑图和安装包所用的 Python。")
+        browse = box.addButton("选择文件", QMessageBox.ButtonRole.AcceptRole)
+        default = box.addButton("恢复默认", QMessageBox.ButtonRole.ResetRole)
+        box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is browse:
+            return "browse"
+        if clicked is default:
+            return "default"
+        return "cancel"
+
+    def _ask_python_file(self) -> str | None:
+        path, _selected = QFileDialog.getOpenFileName(self, "解释器", "", "Python (python.exe)")
+        return path or None
+
+    def choose_interpreter(self, _checked: bool = False) -> None:
+        choice = self._ask_interpreter_choice()
+        record = self._choice_record()
+        if choice == "cancel":
+            return
+        if choice == "default":
+            clear_choice(record)
+            self.statusBar().showMessage("已恢复默认解释器")
+            return
+        path = self._ask_python_file()
+        if not path:
+            return
+        message = run_probe(path, self._parent_env(), str(self._runner_source()))
+        if message:
+            self.statusBar().showMessage(message)
+            return
+        store_selection(record, executable=path, probe_message=None)
+        if self._process_alive():
+            self.statusBar().showMessage("已选择解释器，下一次运行使用它")
+            return
+        self.statusBar().showMessage("已选择解释器")
+
+    def _install_running(self) -> bool:
+        proc = self._install_proc
+        return proc is not None and proc.state() != QProcess.ProcessState.NotRunning
+
+    def install_package(self, _checked: bool = False) -> None:
+        if self._install_running():
+            return
+        if self._process_alive():
+            self._show_message_panel()
+            plan = plan_install(executable=sys.executable, requirement="unused", running=True)
+            if plan.message:
+                self.output_view.appendPlainText(plan.message)
+            return
+        requirement = self.install_edit.text()
+        if not requirement.strip():
+            return
+        try:
+            executable = self._resolved_interpreter()
+        except InterpreterError as exc:
+            self._show_message_panel()
+            self.output_view.appendPlainText(exc.message)
+            return
+        plan = plan_install(executable=executable, requirement=requirement, running=False)
+        if plan.arguments is None:
+            if plan.message:
+                self._show_message_panel()
+                self.output_view.appendPlainText(plan.message)
+            return
+        self._show_message_panel()
+        self._start_install(plan.arguments)
+
+    def _start_install(self, arguments: list[str]) -> None:
+        proc = QProcess(self)
+        self._install_proc = proc
+        proc.setProcessEnvironment(_qenv(self._child_environment()))
+        proc.readyReadStandardOutput.connect(self._read_install)
+        proc.readyReadStandardError.connect(self._read_install)
+        proc.finished.connect(self._on_install_finished)
+        self.install_button.setEnabled(False)
+        proc.start(arguments[0], arguments[1:])
+
+    def _read_install(self) -> None:
+        proc = self._install_proc
+        if proc is None:
+            return
+        out = bytes(proc.readAllStandardOutput()).decode("utf-8", errors="replace")
+        err = bytes(proc.readAllStandardError()).decode("utf-8", errors="replace")
+        self._append_output(out + err)
+
+    def _on_install_finished(self, code: int, _status) -> None:
+        if self.sender() is not self._install_proc:
+            return
+        if code != 0:
+            self.output_view.appendPlainText("安装失败")
+        self._install_proc = None
+        self.install_button.setEnabled(True)
+
+    def _stop_install(self) -> None:
+        proc = self._install_proc
+        if proc is None:
+            return
+        self._install_proc = None
+        proc.blockSignals(True)
+        if proc.state() != QProcess.ProcessState.NotRunning:
+            proc.kill()
+            proc.waitForFinished(3000)
+        self.install_button.setEnabled(True)
 
     def _on_started(self, token: object, command: dict) -> None:
         if token != self._token or self.proc is None:
@@ -889,8 +1234,7 @@ class MainWindow(QMainWindow):
         if token != self._token or self.proc is None:
             return
         text = bytes(self.proc.readAllStandardOutput()).decode("utf-8", errors="replace")
-        self.output_view.moveCursor(QTextCursor.MoveOperation.End)
-        self.output_view.insertPlainText(text)
+        self._append_output(text)
 
     def _read_stderr(self, token: object) -> None:
         if token != self._token or self.proc is None:
@@ -924,6 +1268,7 @@ class MainWindow(QMainWindow):
             self.pending = set(event.get("next") or []) if self.paused else set()
             self._apply_marks()
             self.statusBar().showMessage("已停下" if self.paused else "运行结束")
+            self._mirror_smoke()
             return
         if kind == "error":
             self.paused = False
@@ -932,6 +1277,7 @@ class MainWindow(QMainWindow):
             detail = event.get("traceback") or event.get("message") or ""
             self.output_view.appendPlainText(str(detail))
             self.statusBar().showMessage("运行失败")
+            self._mirror_smoke()
 
     def _on_finished(self, token: object) -> None:
         if token != self._token:
@@ -961,11 +1307,8 @@ class MainWindow(QMainWindow):
         self._sync_debug_buttons()
 
 
-def _runner_environment() -> QProcessEnvironment:
-    env = QProcessEnvironment.systemEnvironment()
-    root = str(Path(__file__).resolve().parent.parent)
-    current = env.value("PYTHONPATH")
-    env.insert("PYTHONPATH", root if not current else root + os.pathsep + current)
-    env.insert("PYTHONIOENCODING", "utf-8")
-    env.insert("PYTHONUTF8", "1")
+def _qenv(values: dict[str, str]) -> QProcessEnvironment:
+    env = QProcessEnvironment()
+    for key, value in values.items():
+        env.insert(key, value)
     return env
