@@ -45,14 +45,35 @@ Release 里的 `graphcanvas-windows-x64.zip` 是已经打好的窗口程序。�
 
 打包程序运行图时，默认启动旁边的 `python\python.exe`，不会再开一个画布窗口，也不会去搜索系统里的 Python。它只执行你打开的那一个 `.py`，不会去导入该文件旁边的其他模块。图能导入的模块以当前解释器为准，只冻在 `_internal` 里的模块（包括 PySide6）图是看不见的。自带解释器已有 langgraph。菜单「工具 → 解释器」可以改选另一个 `python.exe`。「窗口」里的「安装包」打开安装条，把指定的包装进当前解释器。
 
-重新打包：
+在另一台 64 位 Windows 上打包并发行时，用 Python 3.11，在仓库根目录执行。这台机器要能访问 pypi.org、www.python.org，上传附件时还要能连上 uploads.github.com。只通 api.github.com 不够，附件传不上去。
 
 ```bash
-pyinstaller packaging/graphcanvas.spec
+pip install -r requirements.txt
+pip install pyinstaller
+python -m unittest discover -s tests
+python -m PyInstaller packaging/graphcanvas.spec --noconfirm
 python packaging/bundle_python.py --dest dist/graphcanvas
 ```
 
-产物在 `dist/graphcanvas/`。
+两条打包命令的顺序不能反。PyInstaller 会清空 `dist/graphcanvas`，捆绑脚本必须在它后面。`bundle_python.py` 下载 Python 3.11.9 的 embed-amd64（缓存在临时目录的 `graphcanvas-python-cache`），打开 `import site`，把 `Lib\site-packages` 和 `../runner` 写进 `python311._pth`，再装上 pip 以及与当前环境相同版本的 langgraph，并把 `graphcanvas/__init__.py`、`graphcanvas/runner.py` 拷到 `runner\graphcanvas\`。脚本结束前会用自带解释器检查 `import graphcanvas.runner` 和 `import langgraph`。检查失败就不要发行。
+
+打成 zip 时，压缩包里要有一层 `graphcanvas` 文件夹，其中直接放着 `graphcanvas.exe`、`_internal`、`python`、`runner`。不要只压 exe。
+
+```bash
+python -c "import zipfile; from pathlib import Path; root=Path('dist/graphcanvas'); out=Path('dist/graphcanvas-windows-x64.zip'); out.unlink(missing_ok=True); z=zipfile.ZipFile(out,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=6); [z.write(p, Path('graphcanvas')/p.relative_to(root)) for p in root.rglob('*') if p.is_file() and '__pycache__' not in p.parts]; z.close()"
+```
+
+产物是 `dist/graphcanvas-windows-x64.zip`。发行页已有 v0.2.0、但没有附件时，不要再建一个同名 Release，把 zip 传上去即可：
+
+```bash
+gh release upload v0.2.0 dist/graphcanvas-windows-x64.zip --clobber
+```
+
+以后发新版本再新建。把 `vX.Y.Z` 换成新标签，标签会指向当时的 `main`：
+
+```bash
+gh release create vX.Y.Z dist/graphcanvas-windows-x64.zip --target main --title "vX.Y.Z" --notes "说明"
+```
 
 ## 规格
 
