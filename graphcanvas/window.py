@@ -23,6 +23,7 @@ from PySide6.QtGui import (
     QSyntaxHighlighter,
     QTextCharFormat,
     QTextCursor,
+    QTextDocument,
 )
 from PySide6.QtWidgets import (
     QAbstractButton,
@@ -101,6 +102,11 @@ QScrollBar::add-page, QScrollBar::sub-page { background: #000000; }
 """
 _DARK_EDITOR_STYLE = f"QPlainTextEdit {{ background: {DARK_BG}; color: {DARK_TEXT}; {_FRAME} }}\n{_SCROLLBARS}"
 _LIGHT_EDITOR_STYLE = f"QPlainTextEdit {{ {_FRAME} }}"
+_DARK_FIND_STYLE = f"QWidget#findbar {{ background: {DARK_BG}; }} QLineEdit {{ background: {DARK_BG}; color: {DARK_TEXT}; }}"
+_FIND_WRAPPED = "已从开头继续查找"
+_FIND_WRAPPED_BACK = "已从末尾继续查找"
+_FIND_MISSED = "未找到"
+_FIND_STATUSES = (_FIND_WRAPPED, _FIND_WRAPPED_BACK, _FIND_MISSED)
 _DARK_VIEW_STYLE = f"QGraphicsView {{ background: {DARK_BG}; {_FRAME} }}\n{_SCROLLBARS}"
 _LIGHT_VIEW_STYLE = f"QGraphicsView {{ {_FRAME} }}"
 _PLAIN_FRAME_STYLE = f"QPlainTextEdit {{ {_FRAME} }}"
@@ -112,6 +118,80 @@ _MESSAGE_MIN_HEIGHT = 120
 _CLOSE_REST = "#e2e8f0"
 _CLOSE_HOVER_BG = "#c42b1c"
 _CLOSE_HOVER_INK = "#ffffff"
+
+
+def _plain_selection(cursor: QTextCursor) -> str:
+    """编辑器选区用段落分隔符表示换行，查找串统一成换行。"""
+    return cursor.selectedText().replace(" ", "\n")
+
+
+def _find_literal(document, query: str, start: int) -> tuple[int, int] | None:
+    """从 start 起找下一处区分大小写的字面匹配，返回文档位置区间。"""
+    if "\n" not in query:
+        hit = document.find(query, start)
+        if hit.isNull():
+            return None
+        return hit.selectionStart(), hit.selectionEnd()
+    lines = query.split("\n")
+    block = document.findBlock(start)
+    while block.isValid():
+        index = block.text().find(lines[0], max(start - block.position(), 0))
+        if index >= 0 and block.text().endswith(lines[0], index):
+            end = _span_end(block, lines)
+            if end is not None:
+                return block.position() + index, end
+        start = 0
+        block = block.next()
+    return None
+
+
+def _find_literal_before(document, query: str, start: int) -> tuple[int, int] | None:
+    """找起点严格小于 start 的最后一处字面匹配。"""
+    if start <= 0:
+        return None
+    if "\n" not in query:
+        hit = document.find(query, start, QTextDocument.FindFlag.FindBackward)
+        if hit.isNull():
+            return None
+        return hit.selectionStart(), hit.selectionEnd()
+    lines = query.split("\n")
+    block = document.findBlock(start - 1)
+    limit: int | None = start
+    while block.isValid():
+        found = _last_span(block, lines, limit)
+        if found is not None:
+            return found
+        limit = None
+        block = block.previous()
+    return None
+
+
+def _last_span(block, lines: list[str], limit: int | None) -> tuple[int, int] | None:
+    """块内最靠后、且起点小于 limit 的一处跨行匹配。limit 为空则不限起点。"""
+    text = block.text()
+    first = lines[0]
+    begin = 0
+    chosen: tuple[int, int] | None = None
+    while begin <= len(text):
+        index = text.find(first, begin)
+        if index < 0:
+            return chosen
+        pos = block.position() + index
+        if text.endswith(first, index) and (limit is None or pos < limit):
+            end = _span_end(block, lines)
+            if end is not None:
+                chosen = (pos, end)
+        begin = index + max(len(first), 1)
+    return chosen
+
+
+def _span_end(block, lines: list[str]) -> int | None:
+    """首行已对齐时，其余行必须整行相同，返回最后一行结束的文档位置。"""
+    for line in lines[1:]:
+        block = block.next()
+        if not block.isValid() or block.text() != line:
+            return None
+    return block.position() + len(lines[-1])
 
 
 class PanelCloseButton(QAbstractButton):
@@ -541,11 +621,30 @@ class MainWindow(QMainWindow):
         self._install_action.setCheckable(True)
         self._install_action.setChecked(True)
 
+        self.find_bar = QWidget()
+        self.find_bar.setObjectName("findbar")
+        find_row = QHBoxLayout(self.find_bar)
+        find_row.setContentsMargins(0, 0, 0, 0)
+        self.find_edit = QLineEdit()
+        self.find_edit.returnPressed.connect(self.find_next_from_bar)
+        self.find_next_button = QPushButton("下一个")
+        self.find_next_button.clicked.connect(self.find_next_from_bar)
+        find_row.addWidget(self.find_edit, 1)
+        find_row.addWidget(self.find_next_button)
+        self.find_bar.hide()
+
+        editor_column = QWidget()
+        column = QVBoxLayout(editor_column)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(0)
+        column.addWidget(self.find_bar)
+        column.addWidget(self.editor, 1)
+
         work = QSplitter()
         work.setStyleSheet(_SPLITTER_STYLE)
         work.setChildrenCollapsible(False)
         work.addWidget(self.canvas)
-        work.addWidget(self.editor)
+        work.addWidget(editor_column)
         work.setSizes([640, 560])
 
         self._bottom = QWidget()
@@ -580,6 +679,29 @@ class MainWindow(QMainWindow):
         open_action.setShortcut(QKeySequence.StandardKey.Open)
         open_action.triggered.connect(self.open_file)
         self.menuBar().addMenu("文件").addAction(open_action)
+        edit_menu = self.menuBar().addMenu("编辑")
+        find_action = QAction("查找", self)
+        find_action.setShortcut(QKeySequence.StandardKey.Find)
+        find_action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+        find_action.triggered.connect(self.show_find_bar)
+        edit_menu.addAction(find_action)
+        find_next_action = QAction("查找下一个", self)
+        find_next_action.setShortcut(QKeySequence(Qt.Key.Key_F3))
+        find_next_action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+        find_next_action.triggered.connect(self.find_next_from_selection)
+        self.addAction(find_next_action)
+        edit_menu.addAction(find_next_action)
+        find_prev_action = QAction("查找上一个", self)
+        find_prev_action.setShortcut(QKeySequence("Shift+F3"))
+        find_prev_action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+        find_prev_action.triggered.connect(self.find_previous_from_selection)
+        self.addAction(find_prev_action)
+        edit_menu.addAction(find_prev_action)
+        hide_find_action = QAction(self)
+        hide_find_action.setShortcut(QKeySequence(Qt.Key.Key_Escape))
+        hide_find_action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+        hide_find_action.triggered.connect(self.hide_find_bar)
+        self.addAction(hide_find_action)
         tools = self.menuBar().addMenu("工具")
         choose_action = QAction("解释器", self)
         choose_action.triggered.connect(self.choose_interpreter)
@@ -624,10 +746,12 @@ class MainWindow(QMainWindow):
             self.canvas.view.setBackgroundBrush(QColor(DARK_BG))
             self.canvas.view.setStyleSheet(_DARK_VIEW_STYLE)
             self.editor.setStyleSheet(_DARK_EDITOR_STYLE)
+            self.find_bar.setStyleSheet(_DARK_FIND_STYLE)
         else:
             self.canvas.view.setBackgroundBrush(QBrush(Qt.BrushStyle.NoBrush))
             self.canvas.view.setStyleSheet(_LIGHT_VIEW_STYLE)
             self.editor.setStyleSheet(_LIGHT_EDITOR_STYLE)
+            self.find_bar.setStyleSheet("")
         self.canvas.recolor_edges()
         if self.highlighter is not None:
             self.highlighter.apply_theme(dark)
@@ -662,6 +786,86 @@ class MainWindow(QMainWindow):
             self.canvas.show_message(warning)
         else:
             self.canvas.clear_message()
+
+    def show_find_bar(self, _checked: bool = False) -> None:
+        cursor = self.editor.textCursor()
+        if cursor.hasSelection():
+            self.find_edit.setText(_plain_selection(cursor))
+        self.find_bar.show()
+        self.find_edit.setFocus()
+        self.find_edit.selectAll()
+        if cursor.hasSelection() and not self.editor.textCursor().hasSelection():
+            self.editor.setTextCursor(cursor)
+
+    def hide_find_bar(self, _checked: bool = False) -> None:
+        if self.find_bar.isVisible():
+            self.find_bar.hide()
+
+    def _query_from_selection_or_bar(self) -> str:
+        cursor = self.editor.textCursor()
+        if cursor.hasSelection():
+            query = _plain_selection(cursor)
+            self.find_edit.setText(query)
+            self.find_bar.show()
+            return query
+        return self.find_edit.text()
+
+    def find_next_from_selection(self, _checked: bool = False) -> None:
+        query = self._query_from_selection_or_bar()
+        if not query:
+            return
+        self._find_forward(query)
+
+    def find_previous_from_selection(self, _checked: bool = False) -> None:
+        query = self._query_from_selection_or_bar()
+        if not query:
+            return
+        self._find_backward(query)
+
+    def find_next_from_bar(self, _checked: bool = False) -> None:
+        query = self.find_edit.text()
+        if not query:
+            return
+        self._find_forward(query)
+
+    def _find_forward(self, query: str) -> None:
+        cursor = self.editor.textCursor()
+        start = cursor.selectionEnd() if cursor.hasSelection() else cursor.position()
+        hit = _find_literal(self.editor.document(), query, start)
+        wrapped = False
+        if hit is None and start != 0:
+            hit = _find_literal(self.editor.document(), query, 0)
+            wrapped = hit is not None
+        self._show_find_hit(hit, _FIND_WRAPPED if wrapped else None)
+
+    def _find_backward(self, query: str) -> None:
+        cursor = self.editor.textCursor()
+        start = cursor.selectionStart() if cursor.hasSelection() else cursor.position()
+        document = self.editor.document()
+        hit = _find_literal_before(document, query, start)
+        wrapped = False
+        end = document.characterCount()
+        if hit is None and start < end:
+            hit = _find_literal_before(document, query, end)
+            wrapped = hit is not None
+        self._show_find_hit(hit, _FIND_WRAPPED_BACK if wrapped else None)
+
+    def _show_find_hit(self, hit: tuple[int, int] | None, wrapped_message: str | None) -> None:
+        if hit is None:
+            self.statusBar().showMessage(_FIND_MISSED)
+            return
+        self._jump_range = None
+        self.editor.setExtraSelections([])
+        found = QTextCursor(self.editor.document())
+        found.setPosition(hit[0])
+        found.setPosition(hit[1], QTextCursor.MoveMode.KeepAnchor)
+        self.editor.setTextCursor(found)
+        self.editor.ensureCursorVisible()
+        message = self.statusBar().currentMessage()
+        if wrapped_message:
+            self.statusBar().showMessage(wrapped_message)
+        elif message in _FIND_STATUSES:
+            self.statusBar().clearMessage()
 
     def _on_node(self, name: str) -> None:
         if self.model is None:
