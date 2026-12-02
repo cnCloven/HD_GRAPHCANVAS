@@ -12,7 +12,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QEvent, QProcess, Qt
 from PySide6.QtGui import QTextCursor
-from PySide6.QtWidgets import QApplication, QGraphicsSceneMouseEvent, QPushButton, QToolBar
+from PySide6.QtWidgets import QApplication, QGraphicsSceneMouseEvent, QLineEdit, QPushButton, QToolBar
 from unittest.mock import patch
 
 from graphcanvas.run_gates import ordinary_node_names
@@ -63,6 +63,30 @@ if __name__ == "__main__":
 """
 
 UNRECOGNIZED = "x = 1\n"
+
+ARGV_WINDOW = """import json
+import sys
+from langgraph.graph import StateGraph, START, END
+
+def node(state):
+    return {}
+
+builder = StateGraph(dict)
+builder.add_node("n", node)
+builder.add_edge(START, "n")
+builder.add_edge("n", END)
+graph = builder.compile()
+if __name__ == "__main__":
+    print("ARGV " + json.dumps(sys.argv, ensure_ascii=False), flush=True)
+    graph.invoke({})
+"""
+
+
+def _window_argv(window: MainWindow) -> list:
+    lines = [line for line in window.output_view.toPlainText().splitlines() if line.startswith("ARGV ")]
+    if len(lines) != 1:
+        raise AssertionError(window.output_view.toPlainText())
+    return json.loads(lines[0][len("ARGV ") :])
 
 
 def _press(item, button) -> None:
@@ -195,6 +219,43 @@ class DebugButtonTests(unittest.TestCase):
         finally:
             _close(window)
 
+    def test_argument_field_stays_left_of_run(self):
+        with tempfile.TemporaryDirectory() as raw:
+            path = Path(raw) / "graph.py"
+            path.write_text(RUN_GRAPH, encoding="utf-8")
+            window = MainWindow()
+            try:
+                self._show(window)
+                edit = window.argument_edit
+                self.assertIsInstance(edit, QLineEdit)
+                self.assertEqual(edit.placeholderText(), "命令行参数")
+                self.assertEqual(edit.maximumWidth(), 320)
+                self.assertNotIn(edit, window._debug_actions)
+                self.assertTrue(edit.isVisible())
+                self.assertTrue(_widget_in(edit, _main_toolbar(window)))
+                self.assertLess(
+                    edit.mapToGlobal(edit.rect().center()).x(),
+                    window.run_button.mapToGlobal(window.run_button.rect().center()).x(),
+                )
+                labels = [action.text() for action in _main_toolbar(window).actions()]
+                self.assertIn("保存", labels)
+                self.assertIn("深色背景", labels)
+                edit.returnPressed.emit()
+                self.assertEqual(window.statusBar().currentMessage(), "尚未打开文件")
+                window.statusBar().clearMessage()
+                window.run_button.click()
+                self.assertEqual(window.statusBar().currentMessage(), "尚未打开文件")
+
+                self.assertTrue(window.load_path(path))
+                window._toggle_breakpoint("greet")
+                window.run_graph()
+                self.assertTrue(_wait(lambda: window._process_alive()))
+                self.assertTrue(edit.isVisible())
+                self.assertFalse(window.run_button.isVisible())
+                _assert_running_buttons(self, window)
+            finally:
+                _close(window)
+
     def test_idle_shows_only_run(self):
         window = MainWindow()
         try:
@@ -280,6 +341,153 @@ class DebugButtonTests(unittest.TestCase):
     def _show(self, window: MainWindow) -> None:
         window.show()
         self._app.processEvents()
+
+
+class ArgumentRunTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._app = QApplication.instance() or QApplication([])
+
+    def _open(self, window: MainWindow, path: Path) -> None:
+        window.show()
+        self._app.processEvents()
+        self.assertTrue(window.load_path(path))
+
+    def _finished(self, window: MainWindow) -> bool:
+        return "运行结束" in window.statusBar().currentMessage() and "ARGV " in window.output_view.toPlainText()
+
+    def test_blank_and_whitespace_leave_argv_unchanged(self):
+        with tempfile.TemporaryDirectory() as raw:
+            path = Path(raw) / "graph.py"
+            path.write_text(ARGV_WINDOW, encoding="utf-8")
+            window = MainWindow()
+            try:
+                self._open(window, path)
+                window.run_graph()
+                self.assertTrue(_wait(lambda: self._finished(window)))
+                blank = _window_argv(window)
+                self.assertNotEqual(blank[0], str(path))
+                self.assertNotIn("arguments", window.sent_commands[-1])
+                window.argument_edit.setText(" \t ")
+                window.run_graph()
+                self.assertTrue(_wait(lambda: window.statusBar().currentMessage() == "正在运行" or self._finished(window)))
+                self.assertTrue(_wait(lambda: self._finished(window)))
+                self.assertEqual(_window_argv(window), blank)
+                self.assertNotIn("arguments", window.sent_commands[-1])
+            finally:
+                _close(window)
+
+    def test_quoted_text_is_sent_as_argv(self):
+        with tempfile.TemporaryDirectory() as raw:
+            path = Path(raw) / "graph.py"
+            path.write_text(ARGV_WINDOW, encoding="utf-8")
+            window = MainWindow()
+            try:
+                self._open(window, path)
+                window.argument_edit.setText('alpha "beta gamma"')
+                window.run_graph()
+                self.assertTrue(_wait(lambda: self._finished(window)))
+                self.assertEqual(_window_argv(window), [str(path), "alpha", "beta gamma"])
+                self.assertEqual(window.sent_commands[-1]["arguments"], ["alpha", "beta gamma"])
+            finally:
+                _close(window)
+
+    def test_unclosed_quote_does_not_start(self):
+        with tempfile.TemporaryDirectory() as raw:
+            path = Path(raw) / "graph.py"
+            path.write_text(ARGV_WINDOW, encoding="utf-8")
+            window = MainWindow()
+            try:
+                self._open(window, path)
+                window.argument_edit.setText('"alpha')
+                window.run_graph()
+                QApplication.processEvents()
+                self.assertIsNone(window.proc)
+                self.assertEqual(window.sent_commands, [])
+                _assert_only_run(self, window)
+                self.assertIn("引号没有成对", window.statusBar().currentMessage())
+            finally:
+                _close(window)
+
+    def test_step_keeps_the_argv_from_startup(self):
+        with tempfile.TemporaryDirectory() as raw:
+            path = Path(raw) / "graph.py"
+            path.write_text(ARGV_WINDOW, encoding="utf-8")
+            window = MainWindow()
+            try:
+                self._open(window, path)
+                window.argument_edit.setText("alpha")
+                window._toggle_breakpoint("n")
+                window.run_graph()
+                self.assertTrue(_wait(lambda: window.paused and window._process_alive() and "ARGV " in window.output_view.toPlainText()))
+                printed = _window_argv(window)
+                pid = int(window.proc.processId())
+                window.argument_edit.setText("changed")
+                window.step_graph()
+                self.assertTrue(_wait(lambda: self._finished(window)))
+                self.assertEqual(_window_argv(window), printed)
+                self.assertEqual(int(window.proc.processId()), pid)
+                resume = [command for command in window.sent_commands if command.get("cmd") == "resume"]
+                self.assertEqual(resume, [{"cmd": "resume", "interrupt_before": ["n"]}])
+            finally:
+                _close(window)
+
+
+class ArgumentFieldLifetimeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._app = QApplication.instance() or QApplication([])
+
+    def test_switching_files_clears_and_the_same_path_keeps_text(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            path = root / "graph.py"
+            other = root / "other.py"
+            path.write_text(ARGV_WINDOW, encoding="utf-8")
+            other.write_text(ARGV_WINDOW, encoding="utf-8")
+            window = MainWindow()
+            try:
+                window.show()
+                self._app.processEvents()
+                self.assertEqual(window.argument_edit.text(), "")
+                self.assertFalse((root / "layout.json").exists())
+                self.assertTrue(window.load_path(path))
+                window.argument_edit.setText("alpha")
+                self.assertTrue(window.load_path(path))
+                self.assertEqual(window.argument_edit.text(), "alpha")
+                self.assertEqual(window.source_path, path)
+                self.assertTrue(window.load_path(other))
+                self.assertEqual(window.argument_edit.text(), "")
+                self.assertEqual(window.source_path, other)
+            finally:
+                _close(window)
+
+    def test_cancelled_load_and_read_failure_keep_the_text(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            path = root / "graph.py"
+            other = root / "other.py"
+            bad = root / "bad.py"
+            path.write_text(ARGV_WINDOW, encoding="utf-8")
+            other.write_text(ARGV_WINDOW, encoding="utf-8")
+            bad.write_bytes(b"\xff")
+            window = MainWindow()
+            try:
+                window.show()
+                self.assertTrue(window.load_path(path))
+                window.editor.setPlainText(window.editor.toPlainText() + "# dirty\n")
+                window.argument_edit.setText("alpha")
+                window._ask_unsaved = lambda: "cancel"
+                self.assertFalse(window.load_path(other))
+                self.assertEqual(window.argument_edit.text(), "alpha")
+                self.assertEqual(window.source_path, path)
+                window.editor.setPlainText(window.loaded_text)
+                self.assertFalse(window.load_path(bad))
+                self.assertEqual(window.argument_edit.text(), "alpha")
+                self.assertEqual(window.source_path, path)
+                self.assertFalse((root / "layout.json").exists())
+            finally:
+                _close(window)
 
 
 class RefuseTests(unittest.TestCase):

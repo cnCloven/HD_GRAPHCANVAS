@@ -70,10 +70,12 @@ from graphcanvas.layout import (
 )
 from graphcanvas.parse import ParseFailure, ParseSuccess, parse_graph, select_graph_variable
 from graphcanvas.run_gates import (
+    UnclosedArguments,
     allows_breakpoint,
     ordinary_node_names,
     packaged_launch,
     runner_arguments,
+    split_run_arguments,
 )
 
 DARK_BG = "#0f172a"
@@ -719,6 +721,11 @@ class MainWindow(QMainWindow):
         relayout_action.triggered.connect(self.relayout)
         toolbar.addAction(relayout_action)
         toolbar.addSeparator()
+        self.argument_edit = QLineEdit()
+        self.argument_edit.setPlaceholderText("命令行参数")
+        self.argument_edit.setMaximumWidth(320)
+        self.argument_edit.returnPressed.connect(self.run_graph)
+        toolbar.addWidget(self.argument_edit)
         self.run_button = QPushButton("运行")
         self.step_button = QPushButton("单步")
         self.continue_button = QPushButton("继续")
@@ -937,7 +944,8 @@ class MainWindow(QMainWindow):
         except (OSError, UnicodeError) as exc:
             self.statusBar().showMessage(f"无法读取：{exc}")
             return False
-        if self.source_path != path:
+        switching = self.source_path != path
+        if switching:
             self.breakpoints.clear()
         self._stop_process()
         variable = select_graph_variable(text)
@@ -959,6 +967,8 @@ class MainWindow(QMainWindow):
             self.canvas.nodes = {}
             self.canvas.scene.clear()
             self.canvas.show_message(f"无法识别图结构：{parsed.message}")
+        if switching:
+            self.argument_edit.clear()
         return True
 
     def save(self) -> bool:
@@ -1202,12 +1212,18 @@ class MainWindow(QMainWindow):
         if self.source_path is None or self.model is None or not self.variable:
             self._refuse("无法识别构建器")
             return
+        arguments = split_run_arguments(self.argument_edit.text())
+        if isinstance(arguments, UnclosedArguments):
+            self._refuse(arguments.message)
+            return
         command = {
             "cmd": "start",
             "path": str(self.source_path),
             "variable": self.variable,
             "interrupt_before": self._interrupt_before(step),
         }
+        if arguments:
+            command["arguments"] = arguments
         self._launch(command)
 
     def _resume(self, step: bool) -> None:

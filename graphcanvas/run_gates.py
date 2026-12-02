@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from dataclasses import dataclass
 
 _NOT_BREAKPOINT = frozenset({"START", "END"})
 
@@ -29,3 +30,40 @@ def runner_arguments(executable: str) -> list[str]:
     from graphcanvas.interpreter import runner_arguments as build
 
     return build(executable)
+
+
+@dataclass(frozen=True)
+class UnclosedArguments:
+    message: str
+
+
+def split_run_arguments(text: str) -> list[str] | UnclosedArguments:
+    """按空白拆命令行参数。引号成组，反斜杠和井号都是普通字符。"""
+    values: list[str] = []
+    current: list[str] = []
+    in_token = False
+    quote: str | None = None
+    for char in text:
+        if quote is not None:
+            if char == quote:
+                quote = None
+            else:
+                current.append(char)
+            continue
+        if char in ('"', "'"):
+            quote = char
+            in_token = True
+            continue
+        if char.isspace():
+            if in_token:
+                values.append("".join(current))
+                current = []
+                in_token = False
+            continue
+        current.append(char)
+        in_token = True
+    if quote is not None:
+        return UnclosedArguments("参数的引号没有成对")
+    if in_token:
+        values.append("".join(current))
+    return values

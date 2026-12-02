@@ -390,6 +390,105 @@ class SingleFileTests(unittest.TestCase):
                 client.close()
 
 
+ARGV_GRAPH = """import json
+import sys
+from pathlib import Path
+from langgraph.graph import StateGraph, START, END
+
+def node(state):
+    return {}
+
+builder = StateGraph(dict)
+builder.add_node("n", node)
+builder.add_edge(START, "n")
+builder.add_edge("n", END)
+graph = builder.compile()
+if __name__ == "__main__":
+    Path("ran.marker").write_text("ran", encoding="utf-8")
+    print("ARGV " + json.dumps(sys.argv, ensure_ascii=False), flush=True)
+    graph.invoke({})
+"""
+
+
+def _printed_argv(text: str) -> list:
+    lines = [line for line in text.splitlines() if line.startswith("ARGV ")]
+    if len(lines) != 1:
+        raise AssertionError(text)
+    return json.loads(lines[0][len("ARGV ") :])
+
+
+class ArgvTests(unittest.TestCase):
+    def _source(self, raw: str) -> tuple[Path, Path]:
+        root = Path(raw)
+        path = root / "graph.py"
+        path.write_text(ARGV_GRAPH, encoding="utf-8")
+        return root, path
+
+    def test_missing_and_empty_arguments_leave_argv_alone(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root, path = self._source(raw)
+            seen = []
+            for extra in ({}, {"arguments": []}):
+                client = RunnerClient(root)
+                try:
+                    client.send({**_start(path, interrupt_before=[]), **extra})
+                    self.assertEqual(client.signal()["event"], "done")
+                    seen.append(_printed_argv(client.wait_stdout("ARGV ")))
+                finally:
+                    client.close()
+            self.assertEqual(seen[0], seen[1])
+            self.assertNotEqual(seen[0][0], str(path))
+
+    def test_arguments_become_sys_argv_after_the_file_path(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root, path = self._source(raw)
+            client = RunnerClient(root)
+            try:
+                command = _start(path, interrupt_before=[])
+                command["arguments"] = ["alpha", "beta gamma"]
+                client.send(command)
+                self.assertEqual(client.signal()["event"], "done")
+                self.assertEqual(
+                    _printed_argv(client.wait_stdout("ARGV ")),
+                    [str(path), "alpha", "beta gamma"],
+                )
+            finally:
+                client.close()
+
+    def test_non_string_argument_errors_before_the_file_runs(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root, path = self._source(raw)
+            client = RunnerClient(root)
+            try:
+                command = _start(path, interrupt_before=[])
+                command["arguments"] = ["alpha", 1]
+                client.send(command)
+                event = client.signal()
+                self.assertEqual(event["event"], "error")
+                self.assertIn("arguments", event["message"])
+                self.assertFalse((root / "ran.marker").exists())
+            finally:
+                client.close()
+
+    def test_resume_does_not_print_argv_again(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root, path = self._source(raw)
+            client = RunnerClient(root)
+            try:
+                command = _start(path, interrupt_before=["n"])
+                command["arguments"] = ["alpha"]
+                client.send(command)
+                paused = client.signal()
+                self.assertEqual(paused["event"], "paused")
+                printed = _printed_argv(client.wait_stdout("ARGV "))
+                self.assertEqual(printed, [str(path), "alpha"])
+                client.send({"cmd": "resume", "interrupt_before": []})
+                self.assertEqual(client.signal()["event"], "done")
+                self.assertEqual(_printed_argv(client.stdout_text()), printed)
+            finally:
+                client.close()
+
+
 class FailureTests(unittest.TestCase):
     def test_exception_emits_error_and_exits(self):
         with tempfile.TemporaryDirectory() as raw:

@@ -146,8 +146,10 @@ def _restore_hook(original) -> None:
     Pregel.invoke = original
 
 
-def _exec_as_main(path: Path) -> None:
+def _exec_as_main(path: Path, arguments: list[str] | None) -> None:
     _prepare_folder(path)
+    if arguments is not None:
+        sys.argv = [str(path), *arguments]
     source = path.read_text(encoding="utf-8")
     namespace = {
         "__name__": "__main__",
@@ -159,11 +161,11 @@ def _exec_as_main(path: Path) -> None:
     exec(compile(source, str(path), "exec", dont_inherit=True), namespace)
 
 
-def _run_user_file(path: Path, control: RunControl) -> None:
+def _run_user_file(path: Path, control: RunControl, arguments: list[str] | None) -> None:
     original = _install_hook(control)
     try:
         try:
-            _exec_as_main(path)
+            _exec_as_main(path, arguments)
         except Exception as exc:
             emit({"event": "error", "message": str(exc), "traceback": traceback.format_exc()})
             os._exit(1)
@@ -190,6 +192,12 @@ def _run_command(control: RunControl, worker: threading.Thread | None, command: 
     kind = command.get("cmd")
     interrupt_before = list(command.get("interrupt_before") or [])
     if kind == "start":
+        raw_arguments = command.get("arguments")
+        arguments: list[str] | None = None
+        if raw_arguments not in (None, []):
+            if not isinstance(raw_arguments, list) or any(not isinstance(item, str) for item in raw_arguments):
+                raise RuntimeError("arguments 必须是字符串列表")
+            arguments = list(raw_arguments)
         control.interrupt_before = interrupt_before
         control.resume_event = threading.Event()
         control.paused = False
@@ -197,7 +205,7 @@ def _run_command(control: RunControl, worker: threading.Thread | None, command: 
         control.last_values = None
         thread = threading.Thread(
             target=_run_user_file,
-            args=(Path(command["path"]), control),
+            args=(Path(command["path"]), control, arguments),
             daemon=True,
         )
         thread.start()

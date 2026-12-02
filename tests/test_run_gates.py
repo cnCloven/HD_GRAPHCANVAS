@@ -6,10 +6,12 @@ from pathlib import Path
 
 from graphcanvas.interpreter import default_interpreter
 from graphcanvas.run_gates import (
+    UnclosedArguments,
     allows_breakpoint,
     ordinary_node_names,
     packaged_launch,
     runner_arguments,
+    split_run_arguments,
 )
 
 
@@ -56,6 +58,36 @@ class RunnerCommandTests(unittest.TestCase):
         self.assertEqual(args, [str(Path(r"C:\Python\python.exe").resolve()), "-m", "graphcanvas.runner"])
         self.assertNotEqual(Path(args[0]), Path(decoy))
         self.assertNotIn("--runner", args)
+
+
+class RunArgumentSplitTests(unittest.TestCase):
+    def test_two_words(self):
+        self.assertEqual(split_run_arguments("alpha beta"), ["alpha", "beta"])
+
+    def test_double_quotes_keep_the_space_and_drop_the_marks(self):
+        self.assertEqual(split_run_arguments('alpha "beta gamma"'), ["alpha", "beta gamma"])
+
+    def test_single_quotes_keep_the_space_and_drop_the_marks(self):
+        self.assertEqual(split_run_arguments("alpha 'beta gamma'"), ["alpha", "beta gamma"])
+
+    def test_backslash_and_hash_stay_literal(self):
+        self.assertEqual(split_run_arguments(r"C:\temp\a #keep"), [r"C:\temp\a", "#keep"])
+
+    def test_empty_quotes_are_one_empty_argument(self):
+        self.assertEqual(split_run_arguments('alpha "" beta'), ["alpha", "", "beta"])
+
+    def test_quotes_glue_to_the_adjacent_word(self):
+        self.assertEqual(split_run_arguments('foo"bar baz"'), ["foobar baz"])
+
+    def test_blank_text_is_no_arguments(self):
+        self.assertEqual(split_run_arguments(""), [])
+        self.assertEqual(split_run_arguments(" \t "), [])
+
+    def test_unclosed_quotes_fail_without_raising(self):
+        for text in ('"alpha', "'alpha"):
+            result = split_run_arguments(text)
+            self.assertIsInstance(result, UnclosedArguments)
+            self.assertIn("引号没有成对", result.message)
 
 
 class FrozenTests(unittest.TestCase):
